@@ -89,6 +89,13 @@ class AlvarPaths:
     def session_file(self, session_id: str) -> Path:
         return self._safe("sessions", f"{self._check_session_id(session_id)}.md")
 
+    def session_lock_file(self, session_id: str) -> Path:
+        """Return the lock file path for a learning session."""
+        return self._safe(
+            "sessions",
+            f"{self._check_session_id(session_id)}.lock",
+        )
+
     def map_file(self, topic: str) -> Path:
         return self._safe("maps", f"{slugify(topic)}.md")
 

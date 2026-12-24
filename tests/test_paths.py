@@ -180,3 +180,52 @@ def test_concurrent_initialization(
 
     # Verify that the resulting state remains valid.
     paths.init()
+
+
+def test_session_lock_path(paths: AlvarPaths) -> None:
+    session_id = "2026-12-24-python-a1b2c3"
+
+    lock_path = paths.session_lock_file(session_id)
+
+    assert lock_path.parent == paths.root / "sessions"
+    assert lock_path.name == f"{session_id}.lock"
+    assert lock_path.is_relative_to(paths.root)
+
+
+@pytest.mark.parametrize(
+    "session_id",
+    [
+        "../outside",
+        "../../escape",
+        "invalid-session",
+        "",
+    ],
+)
+def test_invalid_session_lock_path(
+    paths: AlvarPaths,
+    session_id: str,
+) -> None:
+    with pytest.raises(ValueError):
+        paths.session_lock_file(session_id)
+
+
+@pytest.mark.skipif(
+    os.name != "posix",
+    reason="POSIX symlink test",
+)
+def test_session_lock_rejects_symlink(
+    paths: AlvarPaths,
+    tmp_path: Path,
+) -> None:
+    session_id = "2026-12-24-python-a1b2c3"
+
+    outside = tmp_path / "outside.lock"
+    outside.write_text("protected", encoding="utf-8")
+
+    lock_path = paths.session_lock_file(session_id)
+    lock_path.symlink_to(outside)
+
+    with pytest.raises(UnsafePathError):
+        paths.session_lock_file(session_id)
+
+    assert outside.read_text(encoding="utf-8") == "protected"

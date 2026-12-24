@@ -1,7 +1,10 @@
+import multiprocessing
+
 import pytest
 
 from modules.state.events import CorruptLogError
-from modules.state.session import Session, SessionError, replay
+from modules.state.paths import AlvarPaths
+from modules.state.session import Config, Session, SessionError, replay
 from modules.state.states import State
 
 
@@ -83,3 +86,132 @@ def test_session_refuses_to_write_on_top_of_corruption_or_after_end(paths, cfg):
     other.end()
     with pytest.raises(SessionError):  # stale handle must not write after end
         s.checkpoint("late")
+
+
+def _try_resume_session(
+    project_dir: str,
+    session_id: str,
+) -> str:
+    paths = AlvarPaths.for_project(project_dir)
+
+    try:
+        Session.resume(
+            paths,
+            session_id,
+            Config(),
+        )
+    except SessionError as exc:
+        return str(exc)
+
+    return "resumed"
+
+
+def test_session_lock_blocks_other_process(
+    paths: AlvarPaths,
+    cfg: Config,
+) -> None:
+    session = Session.start(
+        paths,
+        "Python",
+        cfg,
+    )
+
+    session_id = session.snapshot.session_id
+
+    context = multiprocessing.get_context("spawn")
+
+    with context.Pool(processes=1) as pool:
+        with session.drive():
+            result = pool.apply_async(
+                _try_resume_session,
+                (
+                    str(paths.project_root),
+                    session_id,
+                ),
+            )
+
+            assert "already active" in result.get(timeout=15)
+
+        # Once the lock is released, resumption should work.
+        result = pool.apply_async(
+            _try_resume_session,
+            (
+                str(paths.project_root),
+                session_id,
+            ),
+        )
+
+        assert result.get(timeout=15) == "resumed"
+
+
+def test_different_sessions_have_independent_locks(
+    paths: AlvarPaths,
+    cfg: Config,
+) -> None:
+    first = Session.start(
+        paths,
+        "Python",
+        cfg,
+    )
+
+    second = Session.start(
+        paths,
+        "Machine Learning",
+        cfg,
+    )
+
+    context = multiprocessing.get_context("spawn")
+
+    with context.Pool(processes=1) as pool, first.drive():
+        result = pool.apply_async(
+            _try_resume_session,
+            (
+                str(paths.project_root),
+                second.snapshot.session_id,
+            ),
+        )
+
+        assert result.get(timeout=15) == "resumed"
+
+
+def test_session_lock_released_after_exception(
+    paths: AlvarPaths,
+    cfg: Config,
+) -> None:
+    session = Session.start(
+        paths,
+        "Python",
+        cfg,
+    )
+
+    with pytest.raises(RuntimeError, match="Test error"), session.drive():
+        raise RuntimeError("Test error")
+
+    resumed = Session.resume(
+        paths,
+        session.snapshot.session_id,
+        cfg,
+    )
+
+    assert resumed.snapshot.session_id == session.snapshot.session_id
+
+
+def test_nested_session_operations(
+    paths: AlvarPaths,
+    cfg: Config,
+) -> None:
+    session = Session.start(
+        paths,
+        "Python",
+        cfg,
+    )
+
+    with session.drive():
+        session.checkpoint("First checkpoint")
+        session.checkpoint("Second checkpoint")
+
+    events = session.log.read()
+
+    checkpoints = [event for event in events if event["event"] == "checkpoint"]
+
+    assert len(checkpoints) == 2
