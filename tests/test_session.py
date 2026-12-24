@@ -1,7 +1,9 @@
 import multiprocessing
+from pathlib import Path
 
 import pytest
 
+from modules.state import session as session_module
 from modules.state.events import CorruptLogError
 from modules.state.paths import AlvarPaths
 from modules.state.session import Config, Session, SessionError, replay
@@ -215,3 +217,78 @@ def test_nested_session_operations(
     checkpoints = [event for event in events if event["event"] == "checkpoint"]
 
     assert len(checkpoints) == 2
+
+
+def test_resume_recovers_missing_session_stub(
+    paths: AlvarPaths,
+    cfg: Config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_write(
+        path: Path | str,
+        text: str,
+        mode: int = 0o600,
+    ) -> None:
+        raise OSError("Simulated write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            session_module,
+            "atomic_write_text",
+            fail_write,
+        )
+
+        with pytest.raises(
+            OSError,
+            match="Simulated write failure",
+        ):
+            Session.start(paths, "Python", cfg)
+
+    session_id = Session.find_resumable(paths)
+
+    assert session_id is not None
+    assert not paths.session_file(session_id).exists()
+
+    resumed = Session.resume(
+        paths,
+        session_id,
+        cfg,
+    )
+
+    assert resumed.snapshot.session_id == session_id
+    assert paths.session_file(session_id).is_file()
+
+    content = paths.session_file(session_id).read_text(encoding="utf-8")
+
+    assert "# Session: python" in content
+
+
+def test_resume_preserves_existing_session_notes(
+    paths: AlvarPaths,
+    cfg: Config,
+) -> None:
+    session = Session.start(
+        paths,
+        "Python",
+        cfg,
+    )
+
+    session_id = session.snapshot.session_id
+    session_file = paths.session_file(session_id)
+
+    original = session_file.read_text(encoding="utf-8")
+
+    updated = original + "\nMy learning notes.\n"
+
+    session_file.write_text(
+        updated,
+        encoding="utf-8",
+    )
+
+    Session.resume(
+        paths,
+        session_id,
+        cfg,
+    )
+
+    assert session_file.read_text(encoding="utf-8") == updated

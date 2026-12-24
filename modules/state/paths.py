@@ -155,6 +155,13 @@ class AlvarPaths:
             learner = self.learner_md
             queue = self.review_queue
 
+            for path in (learner, queue):
+                if path.is_symlink():
+                    raise UnsafePathError(f"symlink not allowed: {path}")
+
+                if path.exists() and not path.is_file():
+                    raise UnsafePathError(f"not a safe file: {path}")
+
             # Create files only if they do not already exist.
             if not learner.exists():
                 atomic_write_text(learner, _LEARNER_STUB)

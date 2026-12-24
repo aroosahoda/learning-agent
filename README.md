@@ -26,6 +26,10 @@ The `.alvar/` directory stores project-specific learning state.
 
 The locking implementation supports Windows and POSIX systems. POSIX-specific permission tests require a compatible operating system.
 
+- Missing session Markdown files are reconstructed from the event log during resumption, without overwriting existing session notes.
+- Callers must hold the `Session.drive()` context throughout active learning loops; creating or resuming a Session object alone does not retain exclusive ownership.
+
+
 ### Security Scope
 
 These safeguards protect against accidental path traversal, existing symbolic links, and concurrent access by cooperating processes. They do not provide complete protection against malicious local processes performing concurrent filesystem replacement.

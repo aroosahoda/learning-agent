@@ -79,6 +79,23 @@ class Session:
         except SessionBusyError as exc:
             raise SessionError(str(exc)) from exc
 
+    @staticmethod
+    def _ensure_session_stub(
+        paths: AlvarPaths,
+        session_id: str,
+        topic: str,
+    ) -> None:
+        session_file = paths.session_file(session_id)
+
+        if session_file.exists():
+            if not session_file.is_file():
+                raise SessionError("Session path is not a regular file.")
+            return
+
+        stub = f"---\nsession: {session_id}\ntopic: {json.dumps(topic)}\n---\n\n# Session: {slugify(topic)}\n"
+
+        atomic_write_text(session_file, stub)
+
     @classmethod
     def start(
         cls,
@@ -120,11 +137,10 @@ class Session:
                         topic=topic,
                     )
 
-                    stub = f"---\nsession: {sid}\ntopic: {json.dumps(topic)}\n---\n\n# Session: {slugify(topic)}\n"
-
-                    atomic_write_text(
-                        paths.session_file(sid),
-                        stub,
+                    cls._ensure_session_stub(
+                        paths,
+                        sid,
+                        topic,
                     )
 
                     return cls(
@@ -165,6 +181,12 @@ class Session:
 
                 if snap.ended:
                     raise SessionError("Session has already ended.")
+
+                cls._ensure_session_stub(
+                    paths,
+                    session_id,
+                    snap.topic,
+                )
 
                 log = EventLog(
                     paths,

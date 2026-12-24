@@ -229,3 +229,48 @@ def test_session_lock_rejects_symlink(
         paths.session_lock_file(session_id)
 
     assert outside.read_text(encoding="utf-8") == "protected"
+
+
+@pytest.mark.skipif(
+    os.name != "posix",
+    reason="POSIX symlink test",
+)
+@pytest.mark.parametrize(
+    "filename",
+    ["LEARNER.md", "review-queue.json"],
+)
+def test_init_rejects_dangling_symlink(
+    paths: AlvarPaths,
+    tmp_path: Path,
+    filename: str,
+) -> None:
+    target = tmp_path / "nonexistent.txt"
+    state_file = paths.root / filename
+
+    state_file.unlink()
+    state_file.symlink_to(target)
+
+    with pytest.raises(UnsafePathError):
+        paths.init()
+
+    assert state_file.is_symlink()
+    assert not target.exists()
+
+
+@pytest.mark.parametrize(
+    "filename",
+    ["LEARNER.md", "review-queue.json"],
+)
+def test_init_rejects_directory_as_state_file(
+    paths: AlvarPaths,
+    filename: str,
+) -> None:
+    state_file = paths.root / filename
+
+    state_file.unlink()
+    state_file.mkdir()
+
+    with pytest.raises(UnsafePathError):
+        paths.init()
+
+    assert state_file.is_dir()
