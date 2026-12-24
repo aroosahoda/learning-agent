@@ -97,9 +97,8 @@ class Session:
         return None
 
     # -- mutations ------------------------------------------------------
-    # EventLog.append only inspects the log tail (O(1)); Session therefore re-reads the WHOLE
-    # log strictly BEFORE writing, so damage or a concurrent session_ended is caught before
-    # another event is appended on top of it.
+    # Replay before writing to check session-level invariants, including session_ended.
+    # EventLog.append separately validates the committed JSONL prefix under its writer lock.
     def _refresh(self) -> None:
         self.snapshot = replay(self.log.read())
 
