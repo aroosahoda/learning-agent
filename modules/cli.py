@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -19,17 +20,26 @@ def cmd_validate(paths: AlvarPaths, cfg_path: Path) -> int:
         load_config(cfg_path)
     except ConfigError as e:
         problems.append(f"config: {e}")
-    if paths.root.exists():
-        import json
-
+    if paths.root.exists() or paths.root.is_symlink():
         try:
-            validate("review_queue", json.loads(paths.review_queue.read_text(encoding="utf-8")))
+            queue = paths.review_queue
+            if not queue.is_file():
+                raise ValueError(f"not a regular file: {queue}")
+            validate("review_queue", json.loads(queue.read_text(encoding="utf-8")))
         except (SchemaError, ValueError, OSError) as e:
             problems.append(f"review-queue.json: {e}")
-        for f in sorted(paths.events_dir().glob("*.jsonl")):
+        try:
+            events_dir = paths.events_dir()
+            if not events_dir.is_dir():
+                raise ValueError(f"not a directory: {events_dir}")
+            files = sorted(events_dir.glob("*.jsonl"))
+        except (ValueError, OSError) as e:
+            problems.append(f"events: {e}")
+            files = []
+        for f in files:
             try:
-                replay(read_events(f, f.stem))
-            except (CorruptLogError, ValueError) as e:
+                replay(read_events(paths.events_file(f.stem), f.stem))
+            except (CorruptLogError, ValueError, OSError) as e:
                 problems.append(f"events/{f.name}: {e}")
     for p in problems:
         print("PROBLEM:", p, file=sys.stderr)
