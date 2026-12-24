@@ -292,3 +292,122 @@ def test_resume_preserves_existing_session_notes(
     )
 
     assert session_file.read_text(encoding="utf-8") == updated
+
+
+def test_stale_checkpoint_uses_replayed_state(paths, cfg):
+    original = Session.start(paths, "topic", cfg)
+    resumed = Session.resume(paths, original.snapshot.session_id, cfg)
+    resumed.record_transition(State.TEACH)
+    original.checkpoint("stale handle")
+    assert original.snapshot.state is State.TEACH
+    assert original.log.read()[-1]["state"] == "TEACH"
+
+
+@pytest.mark.parametrize(
+    ("event", "fields"),
+    [
+        ("state_transition", {"from": "PLAN", "to": "TEACH"}),
+        ("checkpoint", {"state": "TEACH"}),
+        ("session_resumed", {"from_seq": 0}),
+        ("session_started", {"topic": "duplicate"}),
+    ],
+)
+def test_recovery_refuses_semantic_corruption(paths, cfg, event, fields):
+    s = Session.start(paths, "topic", cfg)
+    s.log.append(event, **fields)
+    with s.log.path.open("ab") as stream:
+        stream.write(b'{"t":')
+    before = s.log.path.read_bytes()
+    assert Session.find_resumable(paths) is None
+    with pytest.raises(CorruptLogError, match="seq 2"):
+        Session.resume(paths, s.snapshot.session_id, cfg)
+    assert s.log.path.read_bytes() == before
+    assert not s.log.path.with_suffix(".jsonl.torn").exists()
+
+
+def test_ended_session_with_torn_tail_is_not_repaired(paths, cfg):
+    s = Session.start(paths, "topic", cfg)
+    s.end()
+    with s.log.path.open("ab") as stream:
+        stream.write(b'{"t":')
+    before = s.log.path.read_bytes()
+    assert Session.find_resumable(paths) is None
+    with pytest.raises(SessionError, match="ended"):
+        Session.resume(paths, s.snapshot.session_id, cfg)
+    assert s.log.path.read_bytes() == before
+    assert not s.log.path.with_suffix(".jsonl.torn").exists()
+
+
+def test_missing_session_does_not_initialize_project(tmp_path, cfg):
+    paths = AlvarPaths.for_project(tmp_path)
+    with pytest.raises(SessionError, match="not found"):
+        Session.resume(paths, "2026-01-01-missing-abcdef", cfg)
+    assert not paths.root.exists()
+
+
+def _crash_worker(project_dir, sid, ready):
+    import os
+    import time
+
+    paths = AlvarPaths.for_project(project_dir)
+    s = Session.resume(paths, sid, Config())
+    with s.drive():
+        s.record_transition(State.PLAN)
+        s.record_transition(State.TEACH)
+        s.checkpoint("committed progress")
+        # Simulate the bytes of an interrupted next append. Hold the session
+        # lock until the parent terminates us without Python cleanup.
+        with s.log.path.open("ab") as stream:
+            stream.write(b'{"event":"state_transition","from":"TEACH"')
+            stream.flush()
+            os.fsync(stream.fileno())
+        ready.set()
+        time.sleep(60)
+
+
+def test_killed_process_recovers_committed_state(paths, cfg):
+    from modules.cli import main
+
+    original = Session.start(paths, "crash recovery", cfg)
+    sid = original.snapshot.session_id
+    notes = paths.session_file(sid)
+    notes.write_text("my existing notes", encoding="utf-8")
+    context = multiprocessing.get_context("spawn")
+    ready = context.Event()
+    process = context.Process(target=_crash_worker, args=(str(paths.project_root), sid, ready))
+    process.start()
+    try:
+        assert ready.wait(timeout=20), "worker did not reach simulated interrupted append"
+        assert Session.find_resumable(paths) is None
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join(timeout=15)
+    assert not process.is_alive()
+    assert process.exitcode not in {0, None}
+
+    before = original.log.path.read_bytes()
+    args = ["--project", str(paths.project_root)]
+    with pytest.raises(CorruptLogError, match="unterminated"):
+        original.log.read()
+    assert main([*args, "validate"]) != 0
+    assert Session.find_resumable(paths) == sid
+    assert original.log.path.read_bytes() == before
+
+    assert main([*args, "resume"]) == 0
+    events = original.log.read()
+    assert replay(events).state is State.TEACH
+    assert [event["seq"] for event in events] == list(range(1, 7))
+    assert events[-1]["event"] == "session_resumed"
+    assert events[-1]["from_seq"] == 5
+    assert original.log.path.with_suffix(".jsonl.torn").read_bytes() == before.rsplit(b"\n", 1)[1] + b"\n"
+    assert notes.read_text(encoding="utf-8") == "my existing notes"
+    assert main([*args, "validate"]) == 0
+
+    original.end()
+    ended_bytes = original.log.path.read_bytes()
+    for mutate in (lambda: original.record_transition(State.QUIZ), lambda: original.checkpoint("late"), original.end):
+        with pytest.raises(SessionError, match="ended"):
+            mutate()
+    assert original.log.path.read_bytes() == ended_bytes
+    assert Session.find_resumable(paths) is None
