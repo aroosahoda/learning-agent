@@ -8,6 +8,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from filelock import FileLock
+
 from modules.schema_check import validate
 from modules.state.atomic import atomic_write_json, atomic_write_text
 
@@ -38,19 +40,35 @@ class AlvarPaths:
     def for_project(cls, project_dir: Path | str = ".") -> AlvarPaths:
         return cls(Path(project_dir).resolve() / ".alvar")
 
+    @property
+    def project_root(self) -> Path:
+        """Return the root directory of the project."""
+        return self.root.parent
+
     # -- safety ---------------------------------------------------------
     def _safe(self, *parts: str) -> Path:
-        candidate = self.root.joinpath(*parts)
-        cur = self.root
-        if cur.is_symlink():
-            raise UnsafePathError(f"{cur} is a symlink")
+        """Resolve a path safely within the .alvar directory."""
+        root = self.root
+
+        if root.is_symlink():
+            raise UnsafePathError(f"{root} is a symlink")
+
+        candidate = root
+
         for part in parts:
-            cur = cur / part
-            if cur.is_symlink():
-                raise UnsafePathError(f"{cur} is a symlink")
+            if not part or part in {".", ".."} or "/" in part or "\\" in part or ":" in part or "\x00" in part:
+                raise UnsafePathError(f"invalid path component: {part!r}")
+
+            candidate = candidate / part
+
+            if candidate.is_symlink():
+                raise UnsafePathError(f"symlink not allowed: {candidate}")
+
         resolved = candidate.resolve()
-        if not resolved.is_relative_to(self.root):
-            raise UnsafePathError(f"{candidate} escapes {self.root}")
+
+        if not resolved.is_relative_to(root):
+            raise UnsafePathError(f"path escapes .alvar/: {candidate}")
+
         return resolved
 
     # -- well-known locations ------------------------------------------
@@ -80,21 +98,72 @@ class AlvarPaths:
             raise ValueError(f"invalid session id: {session_id!r}")
         return session_id
 
+    @staticmethod
+    def _ensure_private_dir(directory: Path) -> None:
+        """Create a directory with private permissions."""
+        if directory.is_symlink():
+            raise UnsafePathError(f"symlink not allowed: {directory}")
+
+        directory.mkdir(mode=0o700, exist_ok=True)
+
+        if directory.is_symlink() or not directory.is_dir():
+            raise UnsafePathError(f"not a safe directory: {directory}")
+
+        if os.name == "posix":
+            os.chmod(directory, 0o700)
+
+    @staticmethod
+    def _ensure_private_file(path: Path) -> None:
+        """Restrict permissions without modifying file contents."""
+        if path.is_symlink() or not path.is_file():
+            raise UnsafePathError(f"not a safe file: {path}")
+
+        if os.name == "posix":
+            os.chmod(path, 0o600)
+
     # -- lifecycle ------------------------------------------------------
     def init(self) -> None:
-        """Idempotent: creates missing pieces, never overwrites existing data."""
-        if self.root.is_symlink():
-            raise UnsafePathError(f"{self.root} is a symlink")
-        self.root.mkdir(mode=0o700, exist_ok=True)
-        for sub in SUBDIRS:
-            self._safe(*sub.split("/"))  # symlink / escape check before creating
-            cur = self.root
-            for part in sub.split("/"):  # mkdir(parents=True) ignores mode for parents
-                cur = cur / part
-                cur.mkdir(mode=0o700, exist_ok=True)
-        if not self.learner_md.exists():
-            atomic_write_text(self.learner_md, _LEARNER_STUB)
-        if not self.review_queue.exists():
-            atomic_write_json(self.review_queue, {"version": 1, "cards": []})
-        validate("review_queue", json.loads(self.review_queue.read_text(encoding="utf-8")))
-        os.chmod(self.root, 0o700)
+        """Initialize the .alvar state directory safely and idempotently."""
+        self._ensure_private_dir(self.root)
+
+        lock_path = self._safe(".init.lock")
+
+        if lock_path.exists():
+            self._ensure_private_file(lock_path)
+
+        with FileLock(str(lock_path), timeout=10, mode=0o600):
+            self._ensure_private_file(lock_path)
+
+            # Create all required directories.
+            for sub in SUBDIRS:
+                current = self.root
+                parts: list[str] = []
+
+                for part in sub.split("/"):
+                    parts.append(part)
+                    current = self._safe(*parts)
+                    self._ensure_private_dir(current)
+
+            # Resolve the initial state files.
+            learner = self.learner_md
+            queue = self.review_queue
+
+            # Create files only if they do not already exist.
+            if not learner.exists():
+                atomic_write_text(learner, _LEARNER_STUB)
+
+            if not queue.exists():
+                atomic_write_json(
+                    queue,
+                    {"version": 1, "cards": []},
+                )
+
+            # Restrict permissions without overwriting existing data.
+            self._ensure_private_file(learner)
+            self._ensure_private_file(queue)
+
+            # Validate the existing or newly created review queue.
+            validate(
+                "review_queue",
+                json.loads(queue.read_text(encoding="utf-8")),
+            )
