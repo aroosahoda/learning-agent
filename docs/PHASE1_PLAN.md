@@ -25,17 +25,24 @@ The starter code in this repo already implements a first version of every Phase 
 ### 1.4 Configuration management  (Owner: Dev B, Reviewer: Dev A)
 - Deliverables: `config.toml` + `modules/config.py` - typed, frozen, validated; unknown keys/sections rejected; size-capped.
 - Done when: every numeric has bounds; allowlist accepts bare hostnames only; missing file -> defaults, bad file -> error (never silently ignored).
-- Risks: typos silently ignored (handled), secrets in config (documented: none allowed), config bounds disagreeing with the event-log window (`max_event_bytes` <= 64 KiB is enforced).
+- Risks: typos silently ignored (handled), secrets in config (documented: none allowed), oversized event records (`max_event_bytes` <= 64 KiB is enforced).
 
 ### 1.5 Event logging & state persistence  (Owner: Dev A, Reviewer: Dev B)
 - Deliverables: `modules/state/atomic.py` (atomic write + cross-platform lock), `modules/state/events.py` (append-only JSONL, schema-validated, monotonic `seq`).
 - Done when: 4 concurrent processes x 15 appends -> exactly seq 1..61 no gaps/dupes; torn final line is quarantined to `.torn`; mid-file corruption is reported, never skipped.
 - Risks: crash mid-write, concurrent writers, log-injection through newlines in values (JSON escaping), oversized events, silent data loss.
+- An LF terminates a committed record. The writer validates all committed records under the lock before appending;
+  only an unterminated tail is quarantined (synced before truncation). Strict reads never repair the log.
+  Recovery may duplicate a fragment in `.torn` if interrupted between quarantine and truncation.
+- Appending scans the complete log (O(n)), acceptable for small Phase 1 sessions. Archive completed sessions only
+  with no active writers; automatic rotation/retention and scalable indexing are deferred to a later phase.
 
 ### 1.6 Session init/resume  (Owner: Dev A, Reviewer: Dev B)
 - Deliverables: `modules/state/session.py` (`start`, `resume`, `find_resumable`, `end`; state derived by pure `replay()`), `modules/cli.py` (`init/start/resume/validate`).
 - Done when: kill -9 during a session then `resume` restores the last state; ended sessions cannot be resumed or written to; `validate` exits non-zero on any problem (CI uses it).
-- Risks: writing on top of a corrupt log (handled: full strict read before every write), stale handle writing after another process ended the session (handled), frontmatter injection via topic (handled by JSON-quoting).
+- Recovery: replay only LF-terminated committed records. A resume verifies the entire committed prefix and lifecycle before quarantining an unterminated final fragment and appending a resume event referencing the previous sequence. A checkpoint records the current replayed state; it cannot override a transition.
+- Discovery selects the newest valid, unended, unlocked session by log modification time (session ID breaks ties). Discovery is read-only with respect to event records; explicit resume rechecks ownership and validity. Strict reads and CLI validation reject a torn tail until recovery completes.
+- Risks: writing on top of a corrupt log (handled by validation before mutation), stale handles and concurrent writers (refresh under the session lock, compare expected sequence at append), and frontmatter injection via topic (JSON-quoting). Existing session Markdown is preserved.
 
 ## Vulnerability & failure checklist (both reviewers use this on every PR)
 
@@ -99,4 +106,4 @@ so nobody blocks anybody: Dev A codes against `schemas/event.schema.json`, Dev B
 - Not run on Windows locally yet - CI matrix is the check. `fsync` of directories and file modes are POSIX-only behaviours.
 - `Session` re-reads the whole log on every write: fine for thousands of events, revisit in Phase 9.
 - `record_transition` accepts any state; the validated transition table is Phase 2.1.
-- No session-level lock: two processes can both drive one session (extra task A-a).
+- Session ownership is cooperative: callers driving a session must use the Session API and its lock. Direct low-level EventLog writes do not enforce the lifecycle; replay and validation detect inconsistent history.

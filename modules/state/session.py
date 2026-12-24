@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import json
 import secrets
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from filelock import FileLock
+
 from modules.config import Config
-from modules.state.atomic import atomic_write_text
-from modules.state.events import CorruptLogError, EventLog, read_events
+from modules.state.atomic import (
+    SessionBusyError,
+    _check_regular_target,
+    atomic_write_text,
+    session_lock,
+)
+from modules.state.events import CorruptLogError, EventLog
 from modules.state.paths import AlvarPaths, slugify
 from modules.state.states import State
 
@@ -29,93 +38,227 @@ class SessionSnapshot:
 
 
 def replay(events: list[dict[str, Any]]) -> SessionSnapshot:
-    """Fold events into current state. Pure function -> trivially testable."""
+    """Fold schema-validated events into a snapshot without performing I/O."""
     if not events or events[0]["event"] != "session_started":
         raise CorruptLogError("log must begin with session_started")
-    topic, state, ended = events[0]["topic"], State.GREET, False
-    for e in events[1:]:
+    sid, topic = events[0]["session"], events[0]["topic"]
+    state, ended = State.GREET, False
+    for seq, e in enumerate(events, start=1):
+        if e["seq"] != seq or e["session"] != sid:
+            raise CorruptLogError(f"event seq {seq}: sequence or session mismatch")
+        if seq == 1:
+            continue
         if ended:
-            raise CorruptLogError(f"event seq {e['seq']} after session_ended")
+            raise CorruptLogError(f"event seq {seq} after session_ended")
         if e["event"] == "state_transition":
+            if e["from"] != state.value:
+                raise CorruptLogError(f"event seq {seq}: transition source does not match {state.value}")
             state = State(e["to"])
         elif e["event"] == "checkpoint":
-            state = State(e["state"])
+            if e["state"] != state.value:
+                raise CorruptLogError(f"event seq {seq}: checkpoint does not match {state.value}")
+        elif e["event"] == "session_resumed":
+            if e["from_seq"] != seq - 1:
+                raise CorruptLogError(f"event seq {seq}: resume does not reference preceding event")
         elif e["event"] == "session_ended":
             ended = True
         elif e["event"] == "session_started":
-            raise CorruptLogError(f"duplicate session_started at seq {e['seq']}")
-    return SessionSnapshot(events[0]["session"], topic, state, events[-1]["seq"], ended)
+            raise CorruptLogError(f"duplicate session_started at seq {seq}")
+    return SessionSnapshot(sid, topic, state, len(events), ended)
+
+
+def _session_file_lock(paths: AlvarPaths, session_id: str) -> FileLock:
+    lock_path = paths.session_lock_file(session_id)
+    _check_regular_target(lock_path)
+    return FileLock(str(lock_path), timeout=0, mode=0o600)
 
 
 class Session:
     def __init__(self, paths: AlvarPaths, snapshot: SessionSnapshot, config: Config) -> None:
         self.paths, self.snapshot, self.config = paths, snapshot, config
         self.log = EventLog(paths, snapshot.session_id, config.logging.max_event_bytes)
+        self._lock = _session_file_lock(paths, snapshot.session_id)
+
+    @contextmanager
+    def drive(self) -> Iterator[None]:
+        """Hold exclusive ownership while driving the session."""
+        try:
+            _check_regular_target(self.paths.session_lock_file(self.snapshot.session_id))
+            with session_lock(self._lock):
+                self._refresh()
+
+                if self.snapshot.ended:
+                    raise SessionError("Session has already ended.")
+
+                yield
+        except SessionBusyError as exc:
+            raise SessionError(str(exc)) from exc
+
+    @staticmethod
+    def _ensure_session_stub(
+        paths: AlvarPaths,
+        session_id: str,
+        topic: str,
+    ) -> None:
+        session_file = paths.session_file(session_id)
+
+        if session_file.exists():
+            if not session_file.is_file():
+                raise SessionError("Session path is not a regular file.")
+            return
+
+        stub = f"---\nsession: {session_id}\ntopic: {json.dumps(topic)}\n---\n\n# Session: {slugify(topic)}\n"
+
+        atomic_write_text(session_file, stub)
 
     @classmethod
-    def start(cls, paths: AlvarPaths, topic: str, config: Config) -> Session:
+    def start(
+        cls,
+        paths: AlvarPaths,
+        topic: str,
+        config: Config,
+    ) -> Session:
         topic = topic.strip()
-        if not topic or len(topic) > 200 or any(ord(c) < 32 for c in topic):
-            raise SessionError("topic must be 1-200 printable characters")
+
+        if not 1 <= len(topic) <= 200 or not topic.isprintable():
+            raise SessionError("Topic must contain 1–200 printable characters.")
+
+        try:
+            slug = slugify(topic, 40)
+        except ValueError as exc:
+            raise SessionError(str(exc)) from exc
+
         paths.init()
+
         day = datetime.now(UTC).strftime("%Y-%m-%d")
+
         for _ in range(5):
-            sid = f"{day}-{slugify(topic, 40)}-{secrets.token_hex(3)}"
-            if not paths.events_file(sid).exists():
-                break
-        else:
-            raise SessionError("could not allocate a unique session id")
-        log = EventLog(paths, sid, config.logging.max_event_bytes)
-        log.append("session_started", topic=topic)
-        # json.dumps quotes the topic so user text cannot inject YAML/frontmatter keys
-        stub = f"---\nsession: {sid}\ntopic: {json.dumps(topic)}\n---\n\n# Session: {slugify(topic)}\n"
-        atomic_write_text(paths.session_file(sid), stub)
-        return cls(paths, replay(log.read()), config)
+            sid = f"{day}-{slug}-{secrets.token_hex(3)}"
+            lock = _session_file_lock(paths, sid)
+
+            try:
+                with session_lock(lock):
+                    if paths.events_file(sid).exists() or paths.session_file(sid).exists():
+                        continue
+
+                    log = EventLog(
+                        paths,
+                        sid,
+                        config.logging.max_event_bytes,
+                    )
+
+                    log.append(
+                        "session_started",
+                        expected_last_seq=0,
+                        topic=topic,
+                    )
+
+                    cls._ensure_session_stub(
+                        paths,
+                        sid,
+                        topic,
+                    )
+
+                    return cls(
+                        paths,
+                        replay(log.read()),
+                        config,
+                    )
+
+            except SessionBusyError:
+                continue
+
+        raise SessionError("Could not allocate a unique session ID.")
 
     @classmethod
-    def resume(cls, paths: AlvarPaths, session_id: str, config: Config) -> Session:
-        events = read_events(paths.events_file(session_id), session_id)
-        if not events:
-            raise SessionError(f"no such session: {session_id}")
-        snap = replay(events)
-        if snap.ended:
-            raise SessionError(f"session {session_id} already ended")
+    def resume(
+        cls,
+        paths: AlvarPaths,
+        session_id: str,
+        config: Config,
+    ) -> Session:
         log = EventLog(paths, session_id, config.logging.max_event_bytes)
-        log.append("session_resumed", from_seq=snap.last_seq)
-        return cls(paths, replay(log.read()), config)
+        if not log.path.exists():
+            raise SessionError("Session not found.")
+
+        try:
+            with session_lock(_session_file_lock(paths, session_id)):
+                # Check all committed records and replay invariants first. A torn
+                # tail is uncommitted: append() quarantines it before writing.
+                events = log.read_committed()
+                if not events:
+                    raise SessionError("Session has no committed start event.")
+
+                snap = replay(events)
+                if snap.ended:
+                    raise SessionError("Session has already ended.")
+
+                cls._ensure_session_stub(paths, session_id, snap.topic)
+
+                log.append(
+                    "session_resumed",
+                    expected_last_seq=snap.last_seq,
+                    from_seq=snap.last_seq,
+                )
+
+                return cls(
+                    paths,
+                    replay(log.read()),
+                    config,
+                )
+
+        except SessionBusyError as exc:
+            raise SessionError(str(exc)) from exc
 
     @classmethod
     def find_resumable(cls, paths: AlvarPaths) -> str | None:
-        files = sorted(paths.events_dir().glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-        for f in files:
+        candidates: list[tuple[float, str]] = []
+        for f in paths.events_dir().glob("*.jsonl"):
             try:
-                snap = replay(read_events(f, f.stem))
-            except (CorruptLogError, ValueError):
-                continue  # `validate` command reports these; don't resume damaged sessions
-            if not snap.ended:
-                return snap.session_id
+                path = paths.events_file(f.stem)
+                if path.is_file():
+                    candidates.append((path.stat().st_mtime, f.stem))
+            except (ValueError, OSError):
+                continue  # validate reports unsafe or unreadable entries
+        for _, sid in sorted(candidates, reverse=True):
+            try:
+                with session_lock(_session_file_lock(paths, sid)):
+                    snap = replay(EventLog(paths, sid).read_committed())
+                    if not snap.ended:
+                        return sid
+            except (CorruptLogError, SessionBusyError, ValueError, OSError):
+                continue
         return None
 
     # -- mutations ------------------------------------------------------
-    # EventLog.append only inspects the log tail (O(1)); Session therefore re-reads the WHOLE
-    # log strictly BEFORE writing, so damage or a concurrent session_ended is caught before
-    # another event is appended on top of it.
+    # Replay before writing to check session-level invariants, including session_ended.
+    # EventLog.append separately validates the committed JSONL prefix under its writer lock.
     def _refresh(self) -> None:
         self.snapshot = replay(self.log.read())
 
-    def _append(self, event: str, /, **fields: Any) -> None:
-        self._refresh()
-        if self.snapshot.ended:
-            raise SessionError(f"session {self.snapshot.session_id} already ended")
-        self.log.append(event, **fields)
+    def _append(self, event: str, /, **fields: object) -> None:
+        """Append with ownership already held and a freshly replayed snapshot."""
+        self.log.append(event, expected_last_seq=self.snapshot.last_seq, **fields)
         self._refresh()
 
     def record_transition(self, to: State) -> None:
-        # Phase 2.1 replaces this with a validated transition table.
-        self._append("state_transition", **{"from": self.snapshot.state.value, "to": to.value})
+        with self.drive():
+            self._append(
+                "state_transition",
+                **{
+                    "from": self.snapshot.state.value,
+                    "to": to.value,
+                },
+            )
 
     def checkpoint(self, summary: str) -> None:
-        self._append("checkpoint", state=self.snapshot.state.value, summary=summary[:2000])
+        with self.drive():
+            self._append(
+                "checkpoint",
+                state=self.snapshot.state.value,
+                summary=summary[:2000],
+            )
 
     def end(self, reason: str = "completed") -> None:
-        self._append("session_ended", reason=reason)
+        with self.drive():
+            self._append("session_ended", reason=reason)

@@ -1,5 +1,6 @@
 import json
 import multiprocessing as mp
+import os
 from pathlib import Path
 
 import pytest
@@ -96,3 +97,125 @@ def test_concurrent_writers_never_duplicate_or_lose_seq(paths):
     events = EventLog(paths, SID).read()
     assert [e["seq"] for e in events] == list(range(1, 62))
     json.dumps(events)
+
+
+@pytest.mark.parametrize("bad_line", [b"garbage\n", b'{"seq":2}\n'])
+def test_append_refuses_corrupt_committed_records(paths, bad_line):
+    log = EventLog(paths, SID)
+    log.append("session_started", topic="t")
+    log.append("checkpoint", state="GREET")
+    good = log.path.read_bytes()
+    for corrupted in (bad_line + good, good + bad_line, good + bad_line + b'{"partial"'):
+        log.path.write_bytes(corrupted)
+        with pytest.raises(CorruptLogError):
+            log.append("checkpoint", state="GREET")
+        assert log.path.read_bytes() == corrupted
+        assert not Path(f"{log.path}.torn").exists()
+
+
+def test_repeated_torn_tails_preserve_quarantine_and_prior_events(paths):
+    log = EventLog(paths, SID)
+    start = log.append("session_started", topic="t")
+    for fragment in (b'{"first"', b'{"second": "\xe2\x82'):
+        with log.path.open("ab") as f:
+            f.write(fragment)
+        log.append("checkpoint", state="GREET")
+    assert log.read()[0] == start
+    assert [e["seq"] for e in log.read()] == [1, 2, 3]
+    assert Path(f"{log.path}.torn").read_bytes() == b'{"first"\n{"second": "\xe2\x82\n'
+
+
+def test_invalid_new_event_does_not_modify_torn_log(paths):
+    from modules.schema_check import SchemaError
+
+    log = EventLog(paths, SID)
+    log.append("session_started", topic="t")
+    original = log.path.read_bytes() + b'{"partial"'
+    log.path.write_bytes(original)
+    with pytest.raises(SchemaError):
+        log.append("checkpoint")
+    assert log.path.read_bytes() == original
+    assert not Path(f"{log.path}.torn").exists()
+
+
+def test_quarantine_failure_leaves_original_log_untouched(paths, monkeypatch):
+    log = EventLog(paths, SID)
+    log.append("session_started", topic="t")
+    original = log.path.read_bytes() + b'{"partial"'
+    log.path.write_bytes(original)
+
+    def fail(fd):
+        raise OSError("simulated fsync failure")
+
+    monkeypatch.setattr(os, "fsync", fail)
+    with pytest.raises(OSError, match="simulated fsync failure"):
+        log.append("checkpoint", state="GREET")
+    assert log.path.read_bytes() == original
+
+
+@pytest.mark.parametrize("suffix", [".torn", ".lock"])
+def test_event_sidecars_reject_symlinks(paths, tmp_path, suffix):
+    log = EventLog(paths, SID)
+    log.append("session_started", topic="t")
+    original = log.path.read_bytes() + b'{"partial"'
+    log.path.write_bytes(original)
+    target = tmp_path / "outside"
+    target.write_bytes(b"untouched")
+    sidecar = Path(f"{log.path}{suffix}")
+    sidecar.unlink(missing_ok=True)
+    try:
+        sidecar.symlink_to(target)
+    except OSError:
+        pytest.skip("symlink creation unavailable")
+    with pytest.raises(ValueError, match="not a regular file"):
+        log.append("checkpoint", state="GREET")
+    assert log.path.read_bytes() == original
+    assert target.read_bytes() == b"untouched"
+
+
+def _crash_mid_append(path, ready):
+    from modules.state.atomic import file_lock
+
+    with file_lock(path):
+        with path.open("ab") as f:
+            f.write(b'{"crash":')
+            f.flush()
+            os.fsync(f.fileno())
+        ready.set()
+        # The parent kills us while we still own the lock.
+        import time
+
+        time.sleep(60)
+
+
+def test_killed_writer_releases_lock_and_next_append_repairs_tail(paths):
+    log = EventLog(paths, SID)
+    first = log.append("session_started", topic="t")
+    ctx = mp.get_context("spawn")
+    ready = ctx.Event()
+    process = ctx.Process(target=_crash_mid_append, args=(log.path, ready))
+    process.start()
+    try:
+        assert ready.wait(15), "writer did not reach the simulated crash point"
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join(15)
+    assert process.exitcode is not None and process.exitcode != 0
+    assert log.append("checkpoint", state="GREET")["seq"] == 2
+    assert log.read()[0] == first
+    assert Path(f"{log.path}.torn").read_bytes() == b'{"crash":\n'
+
+
+def test_expected_sequence_rejects_stale_append_without_repair(paths):
+    log = EventLog(paths, "2026-01-01-test-abcdef")
+    log.append("session_started", topic="test")
+    with log.path.open("ab") as stream:
+        stream.write(b'{"t":')
+    before = log.path.read_bytes()
+    assert len(log.read_committed()) == 1
+    assert log.path.read_bytes() == before
+    with pytest.raises(ValueError, match="event log changed"):
+        log.append("checkpoint", expected_last_seq=0, state="GREET")
+    assert log.path.read_bytes() == before
+    assert not log.path.with_suffix(".jsonl.torn").exists()

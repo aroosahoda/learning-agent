@@ -7,7 +7,7 @@ name = "learning-agent"
 version = "0.1.0"
 description = "Agentic AI tutor: local-first, verified, mastery-gated learning"
 requires-python = ">=3.11"
-dependencies = ["jsonschema>=4.21,<5", "filelock>=3.13,<4"]
+dependencies = ["jsonschema>=4.21,<5", "filelock>=4.3.0,<5"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff", "mypy", "bandit", "pip-audit", "types-jsonschema"]
