@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -84,3 +84,21 @@ def file_lock(target: Path | str, timeout: float = 10.0) -> Iterator[None]:
     _check_regular_target(path)
     with FileLock(str(path), timeout=timeout, mode=0o600):
         yield
+
+
+class SessionBusyError(RuntimeError):
+    """Raised when another process owns the session lock."""
+
+
+@contextlib.contextmanager
+def session_lock(lock: FileLock) -> Iterator[None]:
+    """Acquire exclusive ownership of a session."""
+    try:
+        lock.acquire(timeout=0)
+    except Timeout as exc:
+        raise SessionBusyError("Session is already active in another process.") from exc
+
+    try:
+        yield
+    finally:
+        lock.release()
