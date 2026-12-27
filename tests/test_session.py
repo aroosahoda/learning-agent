@@ -1,7 +1,12 @@
+import multiprocessing
+from pathlib import Path
+
 import pytest
 
+from modules.state import session as session_module
 from modules.state.events import CorruptLogError
-from modules.state.session import Session, SessionError, replay
+from modules.state.paths import AlvarPaths
+from modules.state.session import Config, Session, SessionError, replay
 from modules.state.states import State
 
 
@@ -83,3 +88,207 @@ def test_session_refuses_to_write_on_top_of_corruption_or_after_end(paths, cfg):
     other.end()
     with pytest.raises(SessionError):  # stale handle must not write after end
         s.checkpoint("late")
+
+
+def _try_resume_session(
+    project_dir: str,
+    session_id: str,
+) -> str:
+    paths = AlvarPaths.for_project(project_dir)
+
+    try:
+        Session.resume(
+            paths,
+            session_id,
+            Config(),
+        )
+    except SessionError as exc:
+        return str(exc)
+
+    return "resumed"
+
+
+def test_session_lock_blocks_other_process(
+    paths: AlvarPaths,
+    cfg: Config,
+) -> None:
+    session = Session.start(
+        paths,
+        "Python",
+        cfg,
+    )
+
+    session_id = session.snapshot.session_id
+
+    context = multiprocessing.get_context("spawn")
+
+    with context.Pool(processes=1) as pool:
+        with session.drive():
+            result = pool.apply_async(
+                _try_resume_session,
+                (
+                    str(paths.project_root),
+                    session_id,
+                ),
+            )
+
+            assert "already active" in result.get(timeout=15)
+
+        # Once the lock is released, resumption should work.
+        result = pool.apply_async(
+            _try_resume_session,
+            (
+                str(paths.project_root),
+                session_id,
+            ),
+        )
+
+        assert result.get(timeout=15) == "resumed"
+
+
+def test_different_sessions_have_independent_locks(
+    paths: AlvarPaths,
+    cfg: Config,
+) -> None:
+    first = Session.start(
+        paths,
+        "Python",
+        cfg,
+    )
+
+    second = Session.start(
+        paths,
+        "Machine Learning",
+        cfg,
+    )
+
+    context = multiprocessing.get_context("spawn")
+
+    with context.Pool(processes=1) as pool, first.drive():
+        result = pool.apply_async(
+            _try_resume_session,
+            (
+                str(paths.project_root),
+                second.snapshot.session_id,
+            ),
+        )
+
+        assert result.get(timeout=15) == "resumed"
+
+
+def test_session_lock_released_after_exception(
+    paths: AlvarPaths,
+    cfg: Config,
+) -> None:
+    session = Session.start(
+        paths,
+        "Python",
+        cfg,
+    )
+
+    with pytest.raises(RuntimeError, match="Test error"), session.drive():
+        raise RuntimeError("Test error")
+
+    resumed = Session.resume(
+        paths,
+        session.snapshot.session_id,
+        cfg,
+    )
+
+    assert resumed.snapshot.session_id == session.snapshot.session_id
+
+
+def test_nested_session_operations(
+    paths: AlvarPaths,
+    cfg: Config,
+) -> None:
+    session = Session.start(
+        paths,
+        "Python",
+        cfg,
+    )
+
+    with session.drive():
+        session.checkpoint("First checkpoint")
+        session.checkpoint("Second checkpoint")
+
+    events = session.log.read()
+
+    checkpoints = [event for event in events if event["event"] == "checkpoint"]
+
+    assert len(checkpoints) == 2
+
+
+def test_resume_recovers_missing_session_stub(
+    paths: AlvarPaths,
+    cfg: Config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_write(
+        path: Path | str,
+        text: str,
+        mode: int = 0o600,
+    ) -> None:
+        raise OSError("Simulated write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            session_module,
+            "atomic_write_text",
+            fail_write,
+        )
+
+        with pytest.raises(
+            OSError,
+            match="Simulated write failure",
+        ):
+            Session.start(paths, "Python", cfg)
+
+    session_id = Session.find_resumable(paths)
+
+    assert session_id is not None
+    assert not paths.session_file(session_id).exists()
+
+    resumed = Session.resume(
+        paths,
+        session_id,
+        cfg,
+    )
+
+    assert resumed.snapshot.session_id == session_id
+    assert paths.session_file(session_id).is_file()
+
+    content = paths.session_file(session_id).read_text(encoding="utf-8")
+
+    assert "# Session: python" in content
+
+
+def test_resume_preserves_existing_session_notes(
+    paths: AlvarPaths,
+    cfg: Config,
+) -> None:
+    session = Session.start(
+        paths,
+        "Python",
+        cfg,
+    )
+
+    session_id = session.snapshot.session_id
+    session_file = paths.session_file(session_id)
+
+    original = session_file.read_text(encoding="utf-8")
+
+    updated = original + "\nMy learning notes.\n"
+
+    session_file.write_text(
+        updated,
+        encoding="utf-8",
+    )
+
+    Session.resume(
+        paths,
+        session_id,
+        cfg,
+    )
+
+    assert session_file.read_text(encoding="utf-8") == updated
