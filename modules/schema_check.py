@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from functools import cache, lru_cache
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
 
 SCHEMA_DIR = Path(__file__).resolve().parent.parent / "schemas"
+_SCHEMA_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
 class SchemaError(ValueError):
@@ -29,8 +31,11 @@ def _registry() -> Registry:
 
 @cache
 def _validator(name: str) -> Draft202012Validator:
-    path = SCHEMA_DIR / f"{name}.schema.json"
-    if not path.is_file():
+    if not _SCHEMA_NAME_RE.fullmatch(name):
+        raise SchemaError(f"unknown schema: {name!r}")
+    root = SCHEMA_DIR.resolve()
+    path = (SCHEMA_DIR / f"{name}.schema.json").resolve()
+    if not path.is_relative_to(root) or not path.is_file():
         raise SchemaError(f"unknown schema: {name!r}")
     schema = json.loads(path.read_text(encoding="utf-8"))
     Draft202012Validator.check_schema(schema)
@@ -42,7 +47,7 @@ def schema_names() -> list[str]:
 
 
 def validate(name: str, instance: Any) -> None:
-    errors = sorted(_validator(name).iter_errors(instance), key=lambda e: list(e.absolute_path))
+    errors = sorted(_validator(name).iter_errors(instance), key=lambda e: tuple(str(p) for p in e.absolute_path))
     if errors:
         msg = "; ".join(f"{'/'.join(map(str, e.absolute_path)) or '<root>'}: {e.message[:200]}" for e in errors[:5])
         raise SchemaError(f"{name} schema violation: {msg}")

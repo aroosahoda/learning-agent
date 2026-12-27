@@ -10,7 +10,7 @@ requires-python = ">=3.11"
 dependencies = ["jsonschema>=4.21,<5", "filelock>=4.3.0,<5"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff", "mypy", "bandit", "pip-audit", "types-jsonschema"]
+dev = ["pytest>=8", "ruff", "mypy", "bandit", "pip-audit", "types-jsonschema", "hypothesis>=6,<7"]
 
 [tool.setuptools.packages.find]
 include = ["modules*"]
