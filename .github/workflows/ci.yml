@@ -15,11 +15,25 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "${{ matrix.python }}" }
+      - name: Fail if any .alvar path is tracked in git
+        shell: python
+        run: |
+          import subprocess, sys
+
+          raw = subprocess.check_output(["git", "ls-files", "-z"])
+          paths = [p for p in raw.decode("utf-8", "surrogateescape").split("\0") if p]
+          bad = [p for p in paths if ".alvar" in p.split("/")]
+          if bad:
+              print("ERROR: tracked .alvar path(s) found in git:", file=sys.stderr)
+              for path in bad:
+                  print(f"  - {path}", file=sys.stderr)
+              sys.exit(1)
+          print("OK: no .alvar paths tracked in git.")
       - run: pip install -e ".[dev]"
       - run: ruff check .
       - run: ruff format --check .
       - run: mypy
-      - run: bandit -q -r modules
+      - run: bandit -q -c pyproject.toml -r modules
       - run: pytest
       - run: python -m modules.cli validate
   audit:

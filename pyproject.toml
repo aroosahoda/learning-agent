@@ -34,3 +34,7 @@ ignore = ["S101"]          # assert is fine in tests
 python_version = "3.11"
 strict = true
 files = ["modules"]
+
+[tool.bandit]
+targets = ["modules"]
+exclude_dirs = ["tests", ".venv"]

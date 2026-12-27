@@ -1,4 +1,5 @@
 # Learner data is personal: never commit it
+.alvar
 .alvar/
 __pycache__/
 *.pyc
